@@ -35,7 +35,7 @@ Options:
   --port <port>          Listen port (default: ${DEFAULT_PORT})
   --output <file>        Index output path (default: <input_dir>/${DEFAULT_INDEX_NAME})
   --index-name <name>    Index filename inside input_dir (default: ${DEFAULT_INDEX_NAME})
-  --pattern <glob>       Glob pattern to index (default: ${DEFAULT_PATTERN})
+  --pattern <globs>      Comma-separated glob patterns to index (default: ${DEFAULT_PATTERN})
   --non-recursive        Only scan files directly inside input_dir
   --relative-to <dir>    Base directory for stored file paths (default: input_dir)
   --reindex, --overwrite Replace an existing index output file

@@ -73,8 +73,13 @@ nix run github:3dgi/ticj -- ./seq --reindex
 ```
 
 The indexer uses the trailing numeric `x-y-z` portion of each tile filename as
-`tile_id`; for example, `reconstruction-2-48-16.city.jsonl` is indexed as
-`2-48-16`.
+`tile_id`; for example, `reconstruction-2-48-16.city.json` and
+`reconstruction-2-48-16.city.jsonl` are both indexed as `2-48-16`.
+
+By default the indexer scans both regular CityJSON tiles (`*.city.json`) and
+CityJSONL tiles (`*.city.jsonl`). For regular CityJSON files, the indexed
+`feature_count` is the number of entries in `CityObjects`; for CityJSONL files
+it is the number of feature records.
 
 The indexer reads the file-wide verdict from `+val3dity-report.validity` in the
 [val3dity extension](https://github.com/cityjson/extensions/tree/main/extensions/val3dity/0.3.0)

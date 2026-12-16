@@ -4,6 +4,7 @@ import {
   access,
   mkdir,
   opendir,
+  readFile,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -13,15 +14,16 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { serialize as serializeFlatGeobuf } from "flatgeobuf/lib/mjs/geojson.js";
 
-export const DEFAULT_PATTERN = "*.city.jsonl";
+export const DEFAULT_PATTERNS = ["*.city.json", "*.city.jsonl"];
+export const DEFAULT_PATTERN = DEFAULT_PATTERNS.join(",");
 
 function printUsage() {
   console.error(`Usage: node index_cityjsonl_tiles.js [options] <input_dir> <output>
 
-Build a FlatGeobuf tile index for a folder of CityJSONL tiles.
+Build a FlatGeobuf tile index for a folder of CityJSON and CityJSONL tiles.
 
 Options:
-  --pattern <glob>       Glob pattern to index (default: ${DEFAULT_PATTERN})
+  --pattern <globs>      Comma-separated glob patterns to index (default: ${DEFAULT_PATTERN})
   --non-recursive        Only scan files directly inside input_dir
   --relative-to <dir>    Base directory for stored file paths (default: input_dir)
   --layer-name <name>    Accepted for compatibility; JS output uses FGB default
@@ -183,13 +185,24 @@ async function* walkFiles(dirPath, recursive, root = dirPath) {
 }
 
 async function cityjsonlPaths(inputDir, pattern, recursive) {
-  const matcher = globToRegExp(pattern);
-  const matchRelativePath = normalizeGlob(pattern).includes("/");
+  const patterns = (Array.isArray(pattern) ? pattern : String(pattern).split(","))
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const matchers = patterns.map((value) => {
+    const glob = normalizeGlob(value);
+    return {
+      matcher: globToRegExp(glob),
+      matchRelativePath: glob.includes("/"),
+    };
+  });
   const paths = [];
 
   for await (const file of walkFiles(inputDir, recursive)) {
-    const target = matchRelativePath ? file.relativePath : path.basename(file.fullPath);
-    if (matcher.test(target)) {
+    const matched = matchers.some(({ matcher, matchRelativePath }) => {
+      const target = matchRelativePath ? file.relativePath : path.basename(file.fullPath);
+      return matcher.test(target);
+    });
+    if (matched) {
       paths.push(file.fullPath);
     }
   }
@@ -200,7 +213,7 @@ async function cityjsonlPaths(inputDir, pattern, recursive) {
 function tileIdFromPath(filePath) {
   const name = path.basename(filePath);
   let stem;
-  for (const suffix of [".city.jsonl", ".jsonl", ".json"]) {
+  for (const suffix of [".city.jsonl", ".city.json", ".jsonl", ".json"]) {
     if (name.endsWith(suffix)) {
       stem = name.slice(0, -suffix.length);
       break;
@@ -302,6 +315,42 @@ function collectCityObjectErrors(cityObjects, templates, countsByLod) {
   }
 }
 
+function collectRecordValidation(record, validation) {
+  const report = record["+val3dity-report"];
+  if (typeof report?.validity === "boolean") {
+    validation.validity = (validation.validity ?? true) && report.validity;
+  }
+  if (Array.isArray(report?.error_code_summary)) {
+    for (const entry of report.error_code_summary) {
+      addCodeCount(validation.summaryCounts, entry?.code, entry?.count);
+    }
+  }
+  if (Array.isArray(report?.dataset_errors)) {
+    for (const error of report.dataset_errors) {
+      addCodeCount(validation.datasetCounts, error?.code, 1);
+    }
+  }
+  const recordTemplates = record["geometry-templates"]?.templates;
+  if (record.type === "CityJSON") validation.templates = recordTemplates;
+  if (record.CityObjects) {
+    collectCityObjectErrors(
+      record.CityObjects,
+      recordTemplates ?? validation.templates,
+      validation.countsByLod,
+    );
+  }
+}
+
+function createValidationState() {
+  return {
+    validity: null,
+    templates: undefined,
+    countsByLod: new Map(),
+    summaryCounts: new Map(),
+    datasetCounts: new Map(),
+  };
+}
+
 function summarizeErrorCounts(countsByLod, summaryCounts, datasetCounts) {
   const unattributedCounts = countsByLod.get(null) ?? new Map();
   // The root summary also includes detailed errors. Use it for codes whose
@@ -323,18 +372,49 @@ function summarizeErrorCounts(countsByLod, summaryCounts, datasetCounts) {
     .map(([code, count]) => ({ lod, code, count })));
 }
 
-async function scanTile(filePath) {
+function applyRecordTransform(record, currentScale, currentTranslate) {
+  let scale = currentScale;
+  let translate = currentTranslate;
+  const transform = record.transform;
+  if (transform && typeof transform === "object" && !Array.isArray(transform)) {
+    const recordScale = transform.scale;
+    const recordTranslate = transform.translate;
+    if (Array.isArray(recordScale) && recordScale.length >= 2) {
+      scale = recordScale.slice(0, 3).map((value) => toFloat(value, "transform scale"));
+    }
+    if (Array.isArray(recordTranslate) && recordTranslate.length >= 2) {
+      translate = recordTranslate
+        .slice(0, 3)
+        .map((value) => toFloat(value, "transform translate"));
+    }
+  }
+  return { scale, translate };
+}
+
+function recordEpsg(record) {
+  const metadata = record.metadata;
+  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    return parseEpsg(metadata.referenceSystem);
+  }
+  return null;
+}
+
+function cityObjectCount(record) {
+  const cityObjects = record.CityObjects;
+  if (cityObjects && typeof cityObjects === "object" && !Array.isArray(cityObjects)) {
+    return Object.keys(cityObjects).length;
+  }
+  return 0;
+}
+
+async function scanCityJsonlFile(filePath) {
   let bounds = null;
   let scale = [1, 1, 1];
   let translate = [0, 0, 0];
   let epsg = null;
   let featureCount = 0;
-  let validity = null;
   let lineNumber = 0;
-  let templates;
-  const countsByLod = new Map();
-  const summaryCounts = new Map();
-  const datasetCounts = new Map();
+  const validation = createValidationState();
 
   const lines = createInterface({
     input: createReadStream(filePath, { encoding: "utf8" }),
@@ -353,43 +433,11 @@ async function scanTile(filePath) {
       throw new Error(`${filePath}:${lineNumber}: invalid JSON: ${error.message}`);
     }
 
-    const report = record["+val3dity-report"];
-    if (typeof report?.validity === "boolean") {
-      validity = (validity ?? true) && report.validity;
-    }
-    if (Array.isArray(report?.error_code_summary)) {
-      for (const entry of report.error_code_summary) {
-        addCodeCount(summaryCounts, entry?.code, entry?.count);
-      }
-    }
-    if (Array.isArray(report?.dataset_errors)) {
-      for (const error of report.dataset_errors) addCodeCount(datasetCounts, error?.code, 1);
-    }
-    const recordTemplates = record["geometry-templates"]?.templates;
-    if (record.type === "CityJSON") templates = recordTemplates;
-    if (record.CityObjects) {
-      collectCityObjectErrors(record.CityObjects, recordTemplates ?? templates, countsByLod);
-    }
-
-    const transform = record.transform;
-    if (transform && typeof transform === "object" && !Array.isArray(transform)) {
-      const recordScale = transform.scale;
-      const recordTranslate = transform.translate;
-      if (Array.isArray(recordScale) && recordScale.length >= 2) {
-        scale = recordScale.slice(0, 3).map((value) => toFloat(value, "transform scale"));
-      }
-      if (Array.isArray(recordTranslate) && recordTranslate.length >= 2) {
-        translate = recordTranslate
-          .slice(0, 3)
-          .map((value) => toFloat(value, "transform translate"));
-      }
-    }
+    collectRecordValidation(record, validation);
+    ({ scale, translate } = applyRecordTransform(record, scale, translate));
 
     if (epsg === null) {
-      const metadata = record.metadata;
-      if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
-        epsg = parseEpsg(metadata.referenceSystem);
-      }
+      epsg = recordEpsg(record);
     }
 
     const vertices = record.vertices;
@@ -399,8 +447,62 @@ async function scanTile(filePath) {
     }
   }
 
-  const errorCounts = summarizeErrorCounts(countsByLod, summaryCounts, datasetCounts);
-  return { bounds, epsg, featureCount, validity, errorCounts };
+  const errorCounts = summarizeErrorCounts(
+    validation.countsByLod,
+    validation.summaryCounts,
+    validation.datasetCounts,
+  );
+  return { bounds, epsg, featureCount, validity: validation.validity, errorCounts };
+}
+
+async function scanCityJsonFile(filePath) {
+  let text;
+  try {
+    text = await readFile(filePath, "utf8");
+  } catch (error) {
+    throw new Error(`${filePath}: ${error.message}`);
+  }
+
+  let record;
+  try {
+    record = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (error) {
+    throw new Error(`${filePath}: invalid JSON: ${error.message}`);
+  }
+
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    throw new Error(`${filePath}: expected a CityJSON object`);
+  }
+
+  const { scale, translate } = applyRecordTransform(record, [1, 1, 1], [0, 0, 0]);
+  const vertices = record.vertices;
+  const bounds = Array.isArray(vertices) && vertices.length > 0
+    ? updateBounds(null, vertices, scale, translate)
+    : null;
+  const epsg = recordEpsg(record);
+  const featureCount = bounds === null ? 0 : Math.max(1, cityObjectCount(record));
+  const validation = createValidationState();
+  collectRecordValidation(record, validation);
+  const errorCounts = summarizeErrorCounts(
+    validation.countsByLod,
+    validation.summaryCounts,
+    validation.datasetCounts,
+  );
+
+  return {
+    bounds,
+    epsg,
+    featureCount,
+    validity: validation.validity,
+    errorCounts,
+  };
+}
+
+async function scanTile(filePath) {
+  if (path.extname(filePath).toLowerCase() === ".jsonl") {
+    return scanCityJsonlFile(filePath);
+  }
+  return scanCityJsonFile(filePath);
 }
 
 function polygonFromBounds(bounds) {
