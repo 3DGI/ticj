@@ -154,6 +154,25 @@ test("indexes val3dity occurrences by LoD and aggregates counts across tiles", a
   });
 });
 
+test("ignores a UTF-8 BOM at the start of a CityJSONSeq file", async (t) => {
+  const inputDir = await mkdtemp(path.join(tmpdir(), "ticj-bom-"));
+  t.after(() => rm(inputDir, { recursive: true, force: true }));
+  const output = path.join(inputDir, "tile_index.fgb");
+  const header = { type: "CityJSON", version: "2.0", CityObjects: {}, vertices: [] };
+  const feature = { type: "CityJSONFeature", vertices: [[0, 0, 0], [1, 1, 0]] };
+  const jsonl = "\uFEFF" + [header, feature].map((record) => JSON.stringify(record)).join("\n");
+  await writeFile(path.join(inputDir, "bom.city.jsonl"), jsonl);
+
+  await buildTileIndex({ inputDir, output, logger: { log() {} } });
+  const tiles = [];
+  for await (const indexedFeature of deserialize(await readFile(output))) {
+    tiles.push(tileIndexFeatureToItem(indexedFeature, tiles.length, indexUrl));
+  }
+  assert.equal(tiles.length, 1);
+  assert.equal(tiles[0].tileId, "bom");
+  assert.deepEqual(tiles[0].bounds, [0, 0, 1, 1]);
+});
+
 test("preserves filepath indexes with explicit bounds and feature counts", () => {
   const tile = tileIndexFeatureToItem({
     properties: {
