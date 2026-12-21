@@ -231,6 +231,8 @@ function parseEpsg(referenceSystem) {
   if (typeof referenceSystem !== "string") return null;
   let match = referenceSystem.match(/EPSG\/(?:0\/)?(\d+)$/i);
   if (match) return `EPSG:${match[1]}`;
+  match = referenceSystem.match(/EPSG::(\d+)$/i);
+  if (match) return `EPSG:${match[1]}`;
   match = referenceSystem.match(/EPSG[:/](\d+)$/i);
   if (match) return `EPSG:${match[1]}`;
   return null;
