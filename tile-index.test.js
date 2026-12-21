@@ -154,6 +154,39 @@ test("indexes val3dity occurrences by LoD and aggregates counts across tiles", a
   });
 });
 
+test("indexes EPSG codes from OGC URN reference systems", async (t) => {
+  const inputDir = await mkdtemp(path.join(tmpdir(), "ticj-urn-"));
+  t.after(() => rm(inputDir, { recursive: true, force: true }));
+  const output = path.join(inputDir, "tile_index.fgb");
+  const header = {
+    type: "CityJSON",
+    version: "2.0",
+    metadata: { referenceSystem: "urn:ogc:def:crs:EPSG::7415" },
+    CityObjects: {},
+    vertices: [],
+  };
+  const feature = { type: "CityJSONFeature", vertices: [[0, 0, 0], [1, 1, 0]] };
+  await writeFile(
+    path.join(inputDir, "urn.city.jsonl"),
+    [header, feature].map((record) => JSON.stringify(record)).join("\n"),
+  );
+
+  await buildTileIndex({ inputDir, output, logger: { log() {} } });
+  let fileMeta;
+  const features = [];
+  for await (const indexedFeature of deserialize(
+    await readFile(output),
+    undefined,
+    (headerMeta) => {
+      fileMeta = headerMeta;
+    },
+  )) {
+    features.push(indexedFeature);
+  }
+  assert.equal(features.length, 1);
+  assert.equal(fileMeta.crs.code, 7415);
+});
+
 test("preserves filepath indexes with explicit bounds and feature counts", () => {
   const tile = tileIndexFeatureToItem({
     properties: {
