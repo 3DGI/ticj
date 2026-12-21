@@ -428,7 +428,7 @@ async function scanCityJsonlFile(filePath) {
 
     let record;
     try {
-      record = JSON.parse(trimmed);
+      record = JSON.parse(trimmed.replace(/^\uFEFF/, ""));
     } catch (error) {
       throw new Error(`${filePath}:${lineNumber}: invalid JSON: ${error.message}`);
     }
